@@ -17,6 +17,8 @@ static class Cli
             {
                 "info" => Info(Load(rest), json),
                 "schema" => Schema(Load(rest), json),
+                "rows" => Rows(rest, json),
+                "stats" => Stats(Load(rest), json),
                 _ => Unknown(command),
             };
         }
@@ -144,6 +146,89 @@ static class Cli
         }
     }
 
+    private static int Rows(List<string> rest, bool json)
+    {
+        int limit = 20;
+        string? columnsArg = null;
+        var positional = new List<string>();
+        for (int i = 0; i < rest.Count; i++)
+        {
+            if (rest[i] == "--limit" && i + 1 < rest.Count) limit = int.Parse(rest[++i]);
+            else if (rest[i].StartsWith("--limit=")) limit = int.Parse(rest[i]["--limit=".Length..]);
+            else if (rest[i] == "--columns" && i + 1 < rest.Count) columnsArg = rest[++i];
+            else if (rest[i].StartsWith("--columns=")) columnsArg = rest[i]["--columns=".Length..];
+            else positional.Add(rest[i]);
+        }
+        var file = Load(positional);
+        var indices = SelectColumns(file, columnsArg);
+        var rows = ColumnDecoder.ReadRows(file, indices, limit);
+        var leaves = indices.Select(i => file.Leaves[i]).ToList();
+        if (json)
+        {
+            PrintJson(rows.Select(row => leaves.Select((leaf, i) => (leaf, i))
+                .ToDictionary(x => x.leaf.DottedPath, x => row[x.i]?.ToJsonValue(x.leaf.Element.Logical))));
+            return 0;
+        }
+        var cells = rows.Select(row => row.Select((v, i) =>
+            v?.Format(leaves[i].Element.Logical) ?? "NULL").ToArray()).ToList();
+        var widths = leaves.Select((leaf, i) => Math.Max(leaf.DottedPath.Length,
+            cells.Select(c => c[i].Length).DefaultIfEmpty(0).Max())).ToArray();
+        Console.WriteLine(string.Join(" | ", leaves.Select((leaf, i) => leaf.DottedPath.PadRight(widths[i]))));
+        Console.WriteLine(string.Join("-+-", widths.Select(w => new string('-', w))));
+        foreach (var row in cells)
+            Console.WriteLine(string.Join(" | ", row.Select((c, i) => c.PadRight(widths[i]))));
+        Console.WriteLine($"({rows.Count} row{(rows.Count == 1 ? "" : "s")}{(file.Meta.NumRows > rows.Count ? $" of {file.Meta.NumRows}" : "")})");
+        return 0;
+    }
+
+    private static List<int> SelectColumns(ParquetFile file, string? columnsArg)
+    {
+        if (columnsArg is null) return Enumerable.Range(0, file.Leaves.Count).ToList();
+        var indices = new List<int>();
+        foreach (string name in columnsArg.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+        {
+            int index = file.Leaves.FindIndex(l => l.DottedPath == name || l.Element.Name == name);
+            if (index < 0)
+                throw new ParquetException($"no column '{name}'; columns are: {string.Join(", ", file.Leaves.Select(l => l.DottedPath))}");
+            indices.Add(index);
+        }
+        return indices;
+    }
+
+    private static int Stats(ParquetFile file, bool json)
+    {
+        var entries = new List<(int RowGroup, LeafColumn Leaf, ColumnMetaData Meta)>();
+        for (int rg = 0; rg < file.Meta.RowGroups.Count; rg++)
+            for (int i = 0; i < file.Leaves.Count && i < file.Meta.RowGroups[rg].Columns.Count; i++)
+                if (file.Meta.RowGroups[rg].Columns[i].MetaData is { } meta)
+                    entries.Add((rg, file.Leaves[i], meta));
+        string? FormatStat(LeafColumn leaf, byte[]? bytes) => bytes is null ? null
+            : PValue.FromPlainBytes(leaf.Element.Type!.Value, bytes).Format(leaf.Element.Logical);
+        if (json)
+        {
+            PrintJson(entries.Select(e => new
+            {
+                rowGroup = e.RowGroup, column = e.Leaf.DottedPath,
+                min = FormatStat(e.Leaf, e.Meta.Statistics?.MinValue ?? e.Meta.Statistics?.MinDeprecated),
+                max = FormatStat(e.Leaf, e.Meta.Statistics?.MaxValue ?? e.Meta.Statistics?.MaxDeprecated),
+                nullCount = e.Meta.Statistics?.NullCount,
+                distinctCount = e.Meta.Statistics?.DistinctCount,
+                numValues = e.Meta.NumValues,
+            }));
+            return 0;
+        }
+        foreach (var e in entries)
+        {
+            var st = e.Meta.Statistics;
+            Console.WriteLine($"row group {e.RowGroup}  {e.Leaf.DottedPath}");
+            if (st is null) { Console.WriteLine("  (no statistics)"); continue; }
+            Console.WriteLine($"  min={FormatStat(e.Leaf, st.MinValue ?? st.MinDeprecated) ?? "-"}  " +
+                $"max={FormatStat(e.Leaf, st.MaxValue ?? st.MaxDeprecated) ?? "-"}  " +
+                $"nulls={st.NullCount?.ToString() ?? "-"}  distinct={st.DistinctCount?.ToString() ?? "-"}  values={e.Meta.NumValues}");
+        }
+        return 0;
+    }
+
     internal static string Truncate(string s, int max) => s.Length <= max ? s : s[..max] + "...";
 
     internal static void PrintJson(object value) =>
@@ -157,8 +242,12 @@ static class Cli
         Commands:
           info     file metadata, row groups and column chunks
           schema   schema tree with logical types and def/rep levels
+          rows     decoded rows as a table (flat columns only)
+          stats    per-column min/max/null-count statistics from the footer
 
         Options:
-          --json   machine-readable output
+          --json            machine-readable output
+          --limit N         rows: maximum rows to print (default 20)
+          --columns a,b,c   rows: only these columns (dotted paths)
         """);
 }
