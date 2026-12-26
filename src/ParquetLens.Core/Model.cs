@@ -223,9 +223,13 @@ public sealed class FileMetaData
         CreatedBy = s.GetString(6),
     };
 
-    /// <summary>Rebuild the schema tree from the flat pre-order list.</summary>
+    private SchemaElement? _root;
+
+    /// <summary>Rebuild the schema tree from the flat pre-order list (cached:
+    /// the flat elements are shared, so rebuilding would duplicate children).</summary>
     public SchemaElement SchemaRoot()
     {
+        if (_root is not null) return _root;
         if (Schema.Count == 0) throw new ParquetException("empty schema in footer");
         int index = 0;
         SchemaElement Build()
@@ -238,7 +242,7 @@ public sealed class FileMetaData
         var root = Build();
         if (index != Schema.Count)
             throw new ParquetException($"schema has {Schema.Count - index} trailing element(s) not reachable from the root");
-        return root;
+        return _root = root;
     }
 
     public List<LeafColumn> Leaves()
