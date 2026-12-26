@@ -19,6 +19,8 @@ static class Cli
                 "schema" => Schema(Load(rest), json),
                 "rows" => Rows(rest, json),
                 "stats" => Stats(Load(rest), json),
+                "check" => Check(rest, json),
+                "demo" => Demo(rest, json),
                 _ => Unknown(command),
             };
         }
@@ -229,6 +231,65 @@ static class Cli
         return 0;
     }
 
+    private static int Check(List<string> rest, bool json)
+    {
+        bool strict = rest.Remove("--strict");
+        var file = Load(rest);
+        var findings = Audit.Check(file);
+        int errors = findings.Count(f => f.Severity == "error");
+        int warnings = findings.Count(f => f.Severity == "warning");
+        if (json)
+        {
+            PrintJson(new
+            {
+                ok = errors == 0 && (!strict || warnings == 0),
+                errors, warnings,
+                findings = findings.Select(f => new { severity = f.Severity, where = f.Where, message = f.Message }),
+            });
+        }
+        else
+        {
+            foreach (var finding in findings) Console.WriteLine(finding);
+            Console.WriteLine(findings.Count == 0
+                ? $"check clean: {file.Meta.NumRows} rows, {file.Meta.RowGroups.Count} row group(s), {file.Leaves.Count} columns verified"
+                : $"check finished: {errors} error(s), {warnings} warning(s)");
+        }
+        return errors > 0 || (strict && warnings > 0) ? 1 : 0;
+    }
+
+    private static int Demo(List<string> rest, bool json)
+    {
+        string outPath = "demo.parquet";
+        for (int i = 0; i < rest.Count; i++)
+        {
+            if (rest[i] == "--out" && i + 1 < rest.Count) outPath = rest[++i];
+            else if (rest[i].StartsWith("--out=")) outPath = rest[i]["--out=".Length..];
+        }
+        var cities = new[] { "Lahore", "Karachi", "Islamabad", "Faisalabad" };
+        var rng = new Random(42);
+        int n = 1000;
+        var columns = new List<ColumnDef>
+        {
+            ColumnDef.Int64s("id", Enumerable.Range(1, n).Select(i => (long?)i), optional: false),
+            ColumnDef.Strings("city", Enumerable.Range(0, n).Select(i => i % 97 == 0 ? null : cities[rng.Next(cities.Length)])),
+            ColumnDef.Doubles("temperature_c", Enumerable.Range(0, n).Select(_ => (double?)Math.Round(18 + rng.NextDouble() * 24, 1))),
+            ColumnDef.Int32s("humidity_pct", Enumerable.Range(0, n).Select(_ => (int?)rng.Next(15, 96))),
+            ColumnDef.Bools("raining", Enumerable.Range(0, n).Select(_ => (bool?)(rng.NextDouble() < 0.18))),
+        };
+        byte[] bytes = ParquetWriter.Write(columns, new WriterOptions
+        {
+            Codec = Codec.Gzip, UseDictionary = true, RowGroupSize = 400,
+            KeyValues = [("parquetlens.demo", "weather readings")],
+        });
+        File.WriteAllBytes(outPath, bytes);
+        Console.WriteLine($"wrote {outPath} ({bytes.Length} bytes, {n} rows, dictionary + gzip, 3 row groups)");
+        var file = ParquetFile.Open(bytes);
+        Console.WriteLine();
+        Info(file, json: false);
+        Console.WriteLine();
+        return Rows([outPath, "--limit", "5"], json);
+    }
+
     internal static string Truncate(string s, int max) => s.Length <= max ? s : s[..max] + "...";
 
     internal static void PrintJson(object value) =>
@@ -244,10 +305,14 @@ static class Cli
           schema   schema tree with logical types and def/rep levels
           rows     decoded rows as a table (flat columns only)
           stats    per-column min/max/null-count statistics from the footer
+          check    audit structure, page walks and statistics vs decoded data
+          demo     write a sample file, then inspect it
 
         Options:
           --json            machine-readable output
           --limit N         rows: maximum rows to print (default 20)
           --columns a,b,c   rows: only these columns (dotted paths)
+          --strict          check: warnings also fail (exit 1)
+          --out FILE        demo: where to write the sample (default demo.parquet)
         """);
 }

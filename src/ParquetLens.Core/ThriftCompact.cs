@@ -17,7 +17,12 @@ public abstract record TVal;
 public sealed record TStruct(SortedDictionary<short, TVal> Fields) : TVal
 {
     public TVal? Get(short id) => Fields.TryGetValue(id, out var v) ? v : null;
-    public long? GetLong(short id) => Get(id) is TLong l ? l.Value : null;
+    public long? GetLong(short id) => Get(id) switch
+    {
+        TLong l => l.Value,
+        TSmallInt i => i.Value,
+        _ => null,
+    };
     public bool? GetBool(short id) => Get(id) is TBool b ? b.Value : null;
     public double? GetDouble(short id) => Get(id) is TDouble d ? d.Value : null;
     public byte[]? GetBytes(short id) => Get(id) is TBinary b ? b.Value : null;
@@ -29,6 +34,9 @@ public sealed record TList(List<TVal> Items, byte ElemType) : TVal;
 public sealed record TMap(List<(TVal Key, TVal Value)> Entries, byte KeyType, byte ValueType) : TVal;
 public sealed record TBinary(byte[] Value) : TVal;
 public sealed record TLong(long Value) : TVal;
+/// <summary>Byte/i16/i32 field: Thrift readers skip fields whose compact type
+/// does not match the .thrift declaration, so width must be preserved.</summary>
+public sealed record TSmallInt(long Value, byte CompactType) : TVal;
 public sealed record TDouble(double Value) : TVal;
 public sealed record TBool(bool Value) : TVal;
 
@@ -177,6 +185,7 @@ public sealed class ThriftWriter
             byte type = value switch
             {
                 TBool b => b.Value ? TType.True : TType.False,
+                TSmallInt i => i.CompactType,
                 TLong => TType.I64,
                 TDouble => TType.Double,
                 TBinary => TType.Binary,
@@ -199,6 +208,8 @@ public sealed class ThriftWriter
         switch (value)
         {
             case TLong l: WriteZigzag(l.Value); break;
+            case TSmallInt i when i.CompactType == TType.Byte: _buf.Add((byte)(sbyte)i.Value); break;
+            case TSmallInt i: WriteZigzag(i.Value); break;
             case TDouble d: _buf.AddRange(BitConverter.GetBytes(BitConverter.DoubleToInt64Bits(d.Value))); break;
             case TBinary b: WriteVarint((ulong)b.Value.Length); _buf.AddRange(b.Value); break;
             case TBool b: _buf.Add(b.Value ? TType.True : TType.False); break;
@@ -230,11 +241,15 @@ public static class T
         return new TStruct(map);
     }
     public static TLong Long(long v) => new(v);
+    public static TSmallInt I32(long v) => new(v, TType.I32);
+    public static TSmallInt I16(long v) => new(v, TType.I16);
+    public static TSmallInt Byte(long v) => new(v, TType.Byte);
     public static TBool Bool(bool v) => new(v);
     public static TBinary Bin(byte[] v) => new(v);
     public static TBinary Str(string v) => new(Encoding.UTF8.GetBytes(v));
     public static TList List(byte elemType, IEnumerable<TVal> items) => new([.. items], elemType);
     public static TList Longs(IEnumerable<long> values) => List(TType.I64, values.Select(v => (TVal)new TLong(v)));
+    public static TList Ints(IEnumerable<long> values) => List(TType.I32, values.Select(v => (TVal)new TSmallInt(v, TType.I32)));
     public static TList Strings(IEnumerable<string> values) => List(TType.Binary, values.Select(v => (TVal)Str(v)));
     public static TList Structs(IEnumerable<TStruct> values) => List(TType.Struct, values.Cast<TVal>());
 }

@@ -137,6 +137,16 @@ public sealed class Statistics
     };
 }
 
+internal static class ThriftInts
+{
+    public static long IntValue(TVal v) => v switch
+    {
+        TLong l => l.Value,
+        TSmallInt i => i.Value,
+        _ => throw new ParquetException($"expected integer in metadata, found {v.GetType().Name}"),
+    };
+}
+
 public sealed class ColumnMetaData
 {
     public required PhysicalType Type { get; init; }
@@ -158,7 +168,7 @@ public sealed class ColumnMetaData
     public static ColumnMetaData FromThrift(TStruct s) => new()
     {
         Type = (PhysicalType)(s.GetLong(1) ?? throw new ParquetException("column metadata without type")),
-        Encodings = s.GetList(2).OfType<TLong>().Select(v => (ValueEncoding)v.Value).ToList(),
+        Encodings = s.GetList(2).Select(v => (ValueEncoding)ThriftInts.IntValue(v)).ToList(),
         PathInSchema = s.GetList(3).OfType<TBinary>().Select(b => System.Text.Encoding.UTF8.GetString(b.Value)).ToList(),
         Codec = (Codec)(s.GetLong(4) ?? 0),
         NumValues = s.GetLong(5) ?? 0,
